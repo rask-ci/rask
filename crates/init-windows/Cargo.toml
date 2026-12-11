@@ -1,0 +1,35 @@
+[package]
+name = "rask-init-windows"
+description = "Minimal Windows service daemon for Rask Windows QEMU/KVM guest VMs"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+# Parses E:\net.json written by rask-host.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Validates and normalizes E:\machine-id into canonical hyphenated GUID format.
+uuid = { version = "1.29.3", default-features = false }
+# Derives Display and std::error::Error right beside each ConfigError variant.
+thiserror = "2"
+
+[target.'cfg(windows)'.dependencies]
+# Microsoft official safe-Rust crates for the Windows Service Control Manager and Registry.
+windows-services = "0.100.0"
+windows-registry = "0.100.0"
+# Raw Win32 bindings used only in src/win32.rs for volume mount points, disk/volume IOCTLs, and Job Objects.
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }

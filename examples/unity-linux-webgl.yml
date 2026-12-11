@@ -1,0 +1,219 @@
+# Linux Unity WebGL example: single-workflow `needs:` image chaining
+#
+# Job 1 (`prepare-unity`) starts from the bare Ubuntu base (`rask-from=base`),
+# installs Unity runtime libraries, Unity Editor, and the WebGL module, and
+# saves the result as `unity-<version>` (e.g. `unity-6000.3.14f1`).
+#
+# Job 2 (`build-webgl`) runs automatically via `needs: prepare-unity`, starts
+# from `unity-<version>`, builds the WebGL player, and saves `game-webgl`
+# (preserving `Library/`, Emscripten/Bee caches, and packages for fast future runs).
+#
+# Required GitHub repository secret:
+#   UNITY_LICENSE — contents of your Unity `.ulf` licence file (or replace the
+#                   licence step with serial-number activation via UNITY_SERIAL,
+#                   UNITY_EMAIL, and UNITY_PASSWORD).
+
+name: Unity Linux WebGL (Chained Image Example)
+
+on:
+  workflow_dispatch:
+    inputs:
+      unity_version:
+        description: "Exact Unity version to install (e.g. 6000.3.14f1)"
+        type: string
+        default: "6000.3.14f1"
+      unity_modules:
+        description: "Space-separated Unity modules to install (e.g. webgl, linux-il2cpp)"
+        type: string
+        default: "webgl"
+
+jobs:
+  prepare-unity:
+    name: Prepare Unity Linux WebGL image
+    runs-on:
+      - self-hosted
+      - rask
+      - rask-os=linux
+      - rask-from=base
+      - rask-save=unity-${{ inputs.unity_version }}
+      - rask-timeout=60
+    timeout-minutes: 60
+
+    steps:
+      - name: Install Unity Linux runtime libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            libgl1 libxcursor1 libxrandr2 libfontconfig1 libncurses6 libgtk-3-0t64 \
+            python3 xz-utils unzip
+          sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/*
+
+      - name: Download and install Unity Editor + modules
+        shell: bash
+        env:
+          UNITY_VERSION: ${{ inputs.unity_version }}
+          UNITY_MODULES: ${{ inputs.unity_modules }}
+        run: |
+          set -euo pipefail
+          sudo mkdir -p "/opt/unity/${UNITY_VERSION}"
+          sudo chown -R "$(id -u):$(id -g)" /opt/unity
+
+          python3 - <<'PY'
+          import base64
+          import hashlib
+          import json
+          import os
+          import shutil
+          import subprocess
+          import tempfile
+          import urllib.request
+
+          version = os.environ["UNITY_VERSION"]
+          want_modules = [m for m in os.environ["UNITY_MODULES"].split() if m]
+          unity_root = f"/opt/unity/{version}"
+
+          api_url = f"https://services.api.unity.com/unity/editor/release/v1/releases?version={version}"
+          with urllib.request.urlopen(api_url, timeout=60) as resp:
+              data = json.load(resp)
+
+          linux_dl = None
+          for rel in data.get("results", []):
+              if rel.get("version") != version:
+                  continue
+              for dl in rel.get("downloads", []):
+                  if dl.get("platform") == "LINUX" and dl.get("architecture") == "X86_64":
+                      linux_dl = dl
+                      break
+          if not linux_dl:
+              raise SystemExit(f"Unity {version} Linux x86_64 release not found in {api_url}")
+
+          def verify_sri(path, sri):
+              if not sri:
+                  return
+              algo, b64 = sri.split("-", 1)
+              expected = base64.b64decode(b64).hex()
+              h = hashlib.new(algo)
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(4 * 1024 * 1024), b""):
+                      h.update(chunk)
+              actual = h.hexdigest()
+              if actual != expected:
+                  raise SystemExit(f"Integrity mismatch for {path}: expected {expected}, got {actual}")
+
+          def fetch_and_extract(url, sri, dest, rename=None):
+              if not url.startswith("https://"):
+                  raise SystemExit(f"Refusing non-HTTPS URL: {url}")
+              os.makedirs(dest, exist_ok=True)
+              with tempfile.NamedTemporaryFile(delete=False) as tmp:
+                  tmp_path = tmp.name
+              try:
+                  subprocess.run(["curl", "-fsSL", "--retry", "3", "-o", tmp_path, url], check=True)
+                  verify_sri(tmp_path, sri)
+                  if url.endswith(".zip"):
+                      subprocess.run(["unzip", "-q", "-o", tmp_path, "-d", dest], check=True)
+                  else:
+                      subprocess.run(["tar", "-xf", tmp_path, "-C", dest], check=True)
+                  if rename and rename.get("from") and rename.get("to"):
+                      src = rename["from"].replace("{UNITY_PATH}", unity_root)
+                      dst = rename["to"].replace("{UNITY_PATH}", unity_root)
+                      if os.path.exists(src) and src != dst:
+                          if os.path.exists(dst):
+                              shutil.rmtree(dst)
+                          os.makedirs(os.path.dirname(dst), exist_ok=True)
+                          shutil.move(src, dst)
+              finally:
+                  if os.path.exists(tmp_path):
+                      os.remove(tmp_path)
+
+          print(f"Installing Unity {version} Editor into {unity_root}...")
+          fetch_and_extract(linux_dl["url"], linux_dl.get("integrity"), unity_root)
+
+          # Flatten modules + subModules by id.
+          all_modules = {}
+          def collect(items):
+              for m in items or []:
+                  all_modules[m["id"]] = m
+                  collect(m.get("subModules"))
+          collect(linux_dl.get("modules"))
+
+          for mod_id in want_modules:
+              mod = all_modules.get(mod_id)
+              if not mod:
+                  raise SystemExit(f"Module '{mod_id}' not found for Unity {version} Linux x86_64")
+              dest = (mod.get("destination") or unity_root).replace("{UNITY_PATH}", unity_root)
+              print(f"Installing module '{mod_id}' into {dest}...")
+              fetch_and_extract(mod["url"], mod.get("integrity"), dest, mod.get("extractedPathRename"))
+          PY
+
+          test -x "/opt/unity/${UNITY_VERSION}/Editor/Unity"
+          echo "Installed Unity ${UNITY_VERSION} with modules: ${UNITY_MODULES}"
+
+  build-webgl:
+    name: Build WebGL client
+    needs: prepare-unity
+    runs-on:
+      - self-hosted
+      - rask
+      - rask-os=linux
+      - rask-from=unity-${{ inputs.unity_version }}
+      - rask-save=game-webgl
+      - rask-timeout=90
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository (preserve Library/)
+        uses: actions/checkout@v4
+        with:
+          clean: false
+
+      - name: Install Unity licence (temporary)
+        shell: bash
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+        run: |
+          set -euo pipefail
+          if [ -z "${UNITY_LICENSE:-}" ]; then
+            echo "::error::UNITY_LICENSE secret is not set"
+            exit 1
+          fi
+          mkdir -p "$HOME/.config/unity3d/Unity/licenses"
+          printf '%s' "$UNITY_LICENSE" > "$HOME/.config/unity3d/Unity/licenses/Unity_lic.ulf"
+          chmod 600 "$HOME/.config/unity3d/Unity/licenses/Unity_lic.ulf"
+
+      - name: Build WebGL player
+        shell: bash
+        env:
+          UNITY_VERSION: ${{ inputs.unity_version }}
+        run: |
+          set -euo pipefail
+          UNITY="/opt/unity/${UNITY_VERSION}/Editor/Unity"
+          echo "Image: from=${RASK_IMAGE_FROM:-unknown} save=${RASK_IMAGE_SAVE:-none}"
+
+          set +e
+          "$UNITY" \
+            -batchmode -nographics -quit \
+            -projectPath "$GITHUB_WORKSPACE" \
+            -buildTarget WebGL \
+            -executeMethod BuildScript.BuildWebGL \
+            -logFile /tmp/unity-webgl.log
+          UNITY_EXIT=$?
+          set -e
+          if [ "$UNITY_EXIT" -ne 0 ]; then
+            tail -n 80 /tmp/unity-webgl.log || true
+            exit "$UNITY_EXIT"
+          fi
+
+      - name: Remove Unity licence before image save
+        if: always()
+        shell: bash
+        run: |
+          rm -rf "$HOME/.config/unity3d/Unity/licenses" "$HOME/.local/share/unity3d/Unity/Unity_lic.ulf"
+
+      - name: Upload WebGL build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: webgl-build
+          path: Build/WebGL

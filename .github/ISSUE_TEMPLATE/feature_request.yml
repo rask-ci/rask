@@ -1,0 +1,25 @@
+name: Feature request
+description: Suggest an improvement, new scenario, or platform capability
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem are you trying to solve?
+      description: Describe your CI/CD workload, repository layout, or operational pain point.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: How would you expect Rask to behave?
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Target engine/toolchain (Unity, Unreal, C++, Rust, etc.), guest OS (`linux` / `windows` / `macos`), host count, or workarounds you use today.

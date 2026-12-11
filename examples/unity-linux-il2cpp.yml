@@ -1,0 +1,101 @@
+# Linux Unity IL2CPP example: read-only PR builds vs. cache-saving `main` builds
+#
+# Rask enforces per-image `(repo, branch)` ownership on the host:
+#   - `push`, `schedule`, and `workflow_dispatch` on any non-fork branch may
+#     create a new `rask-save=<name>` image; once created, only its owning
+#     branch may overwrite it (use a new name on feature/upgrade branches).
+#   - `pull_request` runs and non-owning branches must omit `rask-save=` (they
+#     still boot in ~1 s from the latest warm image and discard their VM disk on exit).
+#
+# Prerequisite:
+#   1. Build your toolchain image (`unity-6000.3.14f1` with `linux-il2cpp`) —
+#      for example by running `examples/unity-linux-webgl.yml` with
+#      `unity_modules: "webgl linux-il2cpp"` (or running its `prepare-unity`
+#      job standalone with `unity_modules: "linux-il2cpp"`).
+#   2. Trigger this workflow once via `workflow_dispatch` on `main` with
+#      `clean_build: true` to prime `game-linux-il2cpp` from `unity-6000.3.14f1`.
+#      Subsequent `push` runs on `main` and `pull_request` runs will then clone
+#      `game-linux-il2cpp` automatically.
+
+name: Unity Linux IL2CPP Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      clean_build:
+        description: "Start from unity-6000.3.14f1 instead of cached game-linux-il2cpp"
+        type: boolean
+        default: false
+
+concurrency:
+  group: unity-linux-il2cpp-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-linux:
+    name: Build Linux IL2CPP player
+    # On `main` push / workflow_dispatch: save updated `game-linux-il2cpp`.
+    # On pull requests: omit `rask-save=` (read-only clone of `game-linux-il2cpp`).
+    runs-on: >-
+      ${{ fromJSON(format(
+        '["self-hosted","rask","rask-os=linux","rask-from={0}"{1},"rask-timeout=90"]',
+        ((github.event_name == 'workflow_dispatch' && inputs.clean_build) && 'unity-6000.3.14f1') || 'game-linux-il2cpp',
+        ((github.event_name != 'pull_request' && github.ref == 'refs/heads/main') && ',"rask-save=game-linux-il2cpp"') || ''
+      )) }}
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository (preserve Library/)
+        uses: actions/checkout@v4
+        with:
+          clean: false
+
+      - name: Install Unity licence (temporary)
+        shell: bash
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+        run: |
+          set -euo pipefail
+          if [ -z "${UNITY_LICENSE:-}" ]; then
+            echo "::error::UNITY_LICENSE secret is not set"
+            exit 1
+          fi
+          mkdir -p "$HOME/.config/unity3d/Unity/licenses"
+          printf '%s' "$UNITY_LICENSE" > "$HOME/.config/unity3d/Unity/licenses/Unity_lic.ulf"
+          chmod 600 "$HOME/.config/unity3d/Unity/licenses/Unity_lic.ulf"
+
+      - name: Build Linux IL2CPP player
+        shell: bash
+        run: |
+          set -euo pipefail
+          UNITY=/opt/unity/6000.3.14f1/Editor/Unity
+          echo "Image: from=${RASK_IMAGE_FROM:-unknown} save=${RASK_IMAGE_SAVE:-none}"
+
+          set +e
+          "$UNITY" \
+            -batchmode -nographics -quit \
+            -projectPath "$GITHUB_WORKSPACE" \
+            -buildTarget StandaloneLinux64 \
+            -executeMethod BuildScript.BuildLinuxIL2CPP \
+            -logFile /tmp/unity-linux-il2cpp.log
+          UNITY_EXIT=$?
+          set -e
+          if [ "$UNITY_EXIT" -ne 0 ]; then
+            tail -n 80 /tmp/unity-linux-il2cpp.log || true
+            exit "$UNITY_EXIT"
+          fi
+
+      - name: Remove Unity licence before image save
+        if: always()
+        shell: bash
+        run: |
+          rm -rf "$HOME/.config/unity3d/Unity/licenses" "$HOME/.local/share/unity3d/Unity/Unity_lic.ulf"
+
+      - name: Upload Linux build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-il2cpp-build
+          path: Build/Linux

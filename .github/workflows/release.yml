@@ -1,0 +1,248 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Dry-run version label (e.g. v0.1.0-dry-run); workflow_dispatch builds and verifies without publishing a GitHub Release"
+        required: true
+        default: "v0.1.0-dry-run"
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  release-linux-x86_64:
+    name: Build Linux x86_64 host bundle
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Resolve release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            PUBLISH="true"
+          else
+            TAG="${INPUT_TAG}"
+            PUBLISH="false"
+          fi
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "ERROR: invalid release tag '${TAG}'; expected semantic version starting with 'v' (e.g. v0.1.0 or v0.1.0-rc.1)." >&2
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "publish=${PUBLISH}" >> "${GITHUB_OUTPUT}"
+
+      - name: Verify Cargo.toml version matches tag
+        if: steps.meta.outputs.publish == 'true'
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          CARGO_VERSION="$(awk '/^\[workspace\.package\]/{in_sec=1; next} /^\[/{in_sec=0} in_sec && /^version = /{split($0, a, "\""); print a[2]; exit}' Cargo.toml)"
+          EXPECTED="v${CARGO_VERSION}"
+          if [[ "${TAG}" != "${EXPECTED}" ]]; then
+            echo "ERROR: git tag '${TAG}' does not match Cargo.toml workspace version '${EXPECTED}'. To fix: update Cargo.toml version before tagging." >&2
+            exit 1
+          fi
+
+      - name: Install cross-compile and test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            musl-tools \
+            mingw-w64 \
+            dosfstools \
+            mtools
+
+      - name: Set up Rust stable toolchain via rustup
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          rustup target add x86_64-unknown-linux-musl x86_64-pc-windows-gnu
+          rustc --version
+          cargo --version
+
+      - name: Verify release clippy and tests (default and --features s3)
+        run: |
+          cargo clippy --workspace --all-targets --release --locked -- -D warnings
+          cargo clippy --workspace --all-targets --features rask-host/s3 --release --locked -- -D warnings
+          cargo test --workspace --release --locked
+          cargo test --workspace --features rask-host/s3 --release --locked
+          bash vm/setup-host-check.sh
+
+      - name: Build static Linux x86_64 and Windows guest release binaries
+        run: |
+          cargo build --release --locked --target x86_64-unknown-linux-musl -p rask-host --features s3
+          cargo build --release --locked --target x86_64-unknown-linux-musl -p rask-init-linux
+          cargo build --release --locked --target x86_64-pc-windows-gnu -p rask-init-windows
+
+      - name: Sanity-check built binaries and static linking
+        run: |
+          target/x86_64-unknown-linux-musl/release/rask-host --version
+          for bin in \
+            target/x86_64-unknown-linux-musl/release/rask-host \
+            target/x86_64-unknown-linux-musl/release/rask-init-linux; do
+            info="$(file "${bin}")"
+            echo "${info}"
+            if ! grep -Eq "statically linked|static-pie linked" <<< "${info}"; then
+              echo "ERROR: expected static musl binary for ${bin}, got: ${info}" >&2
+              exit 1
+            fi
+          done
+          file target/x86_64-pc-windows-gnu/release/rask-init-windows.exe
+
+      - name: Generate THIRD_PARTY_LICENSES.txt
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, pathlib, subprocess
+
+          meta = json.loads(
+              subprocess.check_output(
+                  ["cargo", "metadata", "--format-version", "1", "--locked", "--all-features"]
+              )
+          )
+          ws = set(meta["workspace_members"])
+          pkgs = sorted(
+              (p for p in meta["packages"] if p["id"] not in ws),
+              key=lambda p: (p["name"], p["version"]),
+          )
+          assert pkgs, "expected non-empty external crate list from cargo metadata"
+
+          out = [
+              "Rask Third-Party Software Notices and Licenses",
+              "==============================================",
+              "",
+              "Rask itself is licensed under the Elastic License 2.0 (see LICENSE).",
+              "The prebuilt binaries in this release statically link the following",
+              "third-party Rust crates (plus musl libc / MinGW-w64 runtime):",
+              "",
+              f"Total external crates: {len(pkgs)}",
+              "",
+          ]
+
+          license_texts = {}
+          for p in pkgs:
+              lic = p.get("license") or p.get("license_file") or "UNKNOWN"
+              repo = p.get("repository") or p.get("homepage") or ""
+              line = f"- {p['name']} {p['version']} | {lic}"
+              if repo:
+                  line += f" | {repo}"
+              out.append(line)
+
+              pkg_dir = pathlib.Path(p["manifest_path"]).parent.resolve()
+              if pkg_dir.is_dir():
+                  candidates = [
+                      f for f in sorted(pkg_dir.iterdir())
+                      if f.is_file() and f.name.upper().startswith(("LICENSE", "LICENCE", "COPYING", "NOTICE"))
+                  ]
+                  if p.get("license_file"):
+                      lf = (pkg_dir / p["license_file"]).resolve()
+                      if lf.is_file() and pkg_dir in lf.parents and lf not in candidates:
+                          candidates.append(lf)
+                  for f in candidates:
+                      text = f.read_text(encoding="utf-8", errors="replace").strip()
+                      if not text:
+                          continue
+                      digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                      entry = license_texts.setdefault(digest, {"crates": [], "text": text})
+                      label = f"{p['name']} {p['version']} ({f.relative_to(pkg_dir)})"
+                      if label not in entry["crates"]:
+                          entry["crates"].append(label)
+
+          out.append("")
+          out.append("Statically linked C / toolchain runtimes:")
+          runtime_notices = [
+              (
+                  "musl libc (statically linked into rask-host and rask-init-linux)",
+                  [pathlib.Path("/usr/share/doc/musl/copyright"), pathlib.Path("/usr/share/doc/musl-tools/copyright")],
+              ),
+              (
+                  "MinGW-w64 runtime (statically linked into rask-init-windows.exe)",
+                  [pathlib.Path("/usr/share/doc/mingw-w64-common/copyright"), pathlib.Path("/usr/share/doc/mingw-w64/copyright")],
+              ),
+          ]
+          for label, paths in runtime_notices:
+              chosen = next((p for p in paths if p.is_file()), None)
+              assert chosen is not None, f"missing toolchain copyright file for {label}; checked {[str(p) for p in paths]}"
+              text = chosen.read_text(encoding="utf-8", errors="replace").strip()
+              assert text, f"empty toolchain copyright file {chosen} for {label}"
+              out.append(f"- {label} (notice from {chosen})")
+              digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+              entry = license_texts.setdefault(digest, {"crates": [], "text": text})
+              if label not in entry["crates"]:
+                  entry["crates"].append(label)
+
+          out.append("")
+          out.append("=" * 72)
+          out.append("Full Third-Party License and Notice Texts")
+          out.append("=" * 72)
+          for entry in sorted(license_texts.values(), key=lambda e: e["crates"][0]):
+              out.append("")
+              out.append("-" * 72)
+              out.append("Applies to: " + ", ".join(entry["crates"]))
+              out.append("-" * 72)
+              out.append(entry["text"])
+
+          pathlib.Path("dist").mkdir(parents=True, exist_ok=True)
+          pathlib.Path("dist/THIRD_PARTY_LICENSES.txt").write_text(
+              "\n".join(out) + "\n", encoding="utf-8"
+          )
+          PY
+          wc -l dist/THIRD_PARTY_LICENSES.txt
+
+      - name: Package release archive, installer, and SHA256SUMS
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          BUNDLE="rask-${TAG}-linux-x86_64"
+          STAGE="dist/${BUNDLE}"
+          mkdir -p "${STAGE}"
+          install -m 0755 target/x86_64-unknown-linux-musl/release/rask-host "${STAGE}/rask-host"
+          install -m 0755 target/x86_64-unknown-linux-musl/release/rask-init-linux "${STAGE}/rask-init-linux"
+          install -m 0644 target/x86_64-pc-windows-gnu/release/rask-init-windows.exe "${STAGE}/rask-init-windows.exe"
+          install -m 0755 vm/setup-host.sh "${STAGE}/setup-host.sh"
+          install -m 0644 LICENSE "${STAGE}/LICENSE"
+          install -m 0644 dist/THIRD_PARTY_LICENSES.txt "${STAGE}/THIRD_PARTY_LICENSES.txt"
+          install -m 0755 install.sh "dist/install.sh"
+          tar -C dist -czf "dist/${BUNDLE}.tar.gz" "${BUNDLE}"
+          (cd dist && sha256sum "${BUNDLE}.tar.gz" > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Attest build provenance (public release)
+        if: github.event.repository.private == false && steps.meta.outputs.publish == 'true'
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            dist/rask-*.tar.gz
+            dist/install.sh
+            dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          EXTRA_FLAGS=()
+          if [[ "${TAG}" == *-* ]]; then
+            EXTRA_FLAGS+=(--prerelease)
+          fi
+          gh release create "${TAG}" \
+            "dist/rask-${TAG}-linux-x86_64.tar.gz" \
+            "dist/install.sh" \
+            "dist/SHA256SUMS.txt" \
+            --title "Rask ${TAG}" \
+            --generate-notes \
+            "${EXTRA_FLAGS[@]}"

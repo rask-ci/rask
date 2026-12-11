@@ -1,0 +1,99 @@
+# Rask
+
+> Self-hosted, hardware-isolated CI/CD runner host for Linux (Firecracker) and Windows (QEMU/KVM) with instant copy-on-write full-VM images on btrfs. Studios install any toolchain (Unity 6, Unity 7, Unreal, Android SDK, Rust, etc.) using plain GitHub Actions YAML — zero custom image DSL and zero baked-in engine versions.
+
+## Core Mental Model
+
+- **2 disks per VM:**
+  - **Disk 1 (full-VM state disk):** bootable root disk (`100 GiB` sparse `.ext4` on Linux, `150 GiB` sparse `.raw` UEFI GPT + NTFS on Windows). Cloned via instant `btrfs` `FICLONE` from either a bare OS base (`rask-from=base`) or the latest saved version of an image (`rask-from=<name>`). Holds the OS, `rask-init-linux`/`rask-init-windows.exe`, GitHub Actions runner, user-installed toolchains, and workspace (`/home/runner/work` on Linux, `C:\work` on Windows).
+  - **Disk 2 (ephemeral job disk):** never saved (`/mnt/job` on Linux, FAT32 `E:\` on Windows). Carries per-job JIT runner config, fresh random machine-id, network settings, and `RASK_IMAGE_FROM`/`RASK_IMAGE_SAVE` env vars.
+- **Bare OS bases:** Rask never downloads OS media automatically. Operators supply official local OS media (`--tarball` Ubuntu minimal rootfs for Linux, `--iso` Windows Server 2025 ISO for Windows). Small open-source helpers (GitHub Actions runner, `virtio-win` ISO, Git for Windows) are cached under `<data-dir>/cache/` with pinned SHA-256 verification (or overridden locally — 100% air-gapped on Windows; Linux base builds still run `apt-get` inside the rootfs unless packages are served locally).
+- **Image chaining:** Non-fork branch jobs (`push`, `schedule`, `workflow_dispatch`) can start from `base` or any saved image and save a new version under an image name they own (or create a new name). Use standard GitHub Actions `needs:` to chain `base` -> toolchain image -> per-project build images in one workflow; `rask-host` automatically holds a queued child job while an active VM is finishing saving its parent image.
+
+## GitHub Actions `runs-on` Labels
+
+Every Rask job must include `rask`, `rask-os=`, and `rask-from=`. There is no default OS.
+
+| Label | Required | Values | Purpose |
+|---|---|---|---|
+| `rask` | Yes | literal `rask` | Marks the job for `rask-host` pickup |
+| `rask-os=<os>` | Yes | `linux` or `windows` (exact lowercase) | Selects Firecracker (Linux) or QEMU/KVM (Windows) |
+| `rask-from=<src>` | Yes | `base` or `<image-name>` | Disk 1 clone source (`bases/<os>/current` or latest version of `images/<os>/<name>/`) |
+| `rask-save=<name>` | No | `<image-name>` | On job success, saves Disk 1 atomically as the next immutable version `N.<ext>` |
+| `rask-timeout=<min>` | No | integer `>= 1` (capped at 1440 min / 24 h; default 360 min / 6 h) | Host-enforced VM kill deadline (also set GitHub's `timeout-minutes:`) |
+
+- **Image name rules:** 1–64 chars, lowercase ASCII letters (`a-z`), digits (`0-9`), `.`, `_`, `-`, starting with a letter or digit. `base` is reserved.
+- **Private repositories & save permission rules:** Rask is for **private repositories only** (never public repos; require maintainer approval for fork PR workflows in GitHub settings; `rask-host` also pauses JIT runner registration when a queued fork job requests `self-hosted`). `rask-save=` is allowed only on non-fork `push`, `schedule`, or `workflow_dispatch` runs on a real branch (never `pull_request`, forks, or tags — including tags sharing a branch name; `head_sha` is verified on `refs/heads/<branch>`). Ownership is tracked per `(os, image_name)` as `(org/repo, branch)` in local `owner.json` and S3 manifests: any allowed non-fork branch may create a brand-new snapshot name and becomes its owner; once created, only that owning `(repo, branch)` may overwrite it (other branches can still clone `rask-from=` and save to a new name). CLI-seeded images without a GitHub owner may only be claimed by the repo's default branch. Invalid labels or forbidden saves cancel the workflow run and post a failed Check Run with the exact fix.
+
+## Guest Paths, Environment, and Workflow Rules
+
+- **Injected env vars:** `RASK_IMAGE_FROM` (always set to `base` or `<name>`) and `RASK_IMAGE_SAVE` (set when `rask-save=` is active).
+- **Linux guest:** runs as user `runner` (UID/GID `1000`, `HOME=/home/runner`, passwordless `sudo`), workspace `/home/runner/work`, GitHub runner at `/opt/actions-runner`. Before saving, `rask-init-linux` kills leftover processes, scrubs `/etc/machine-id`, `/etc/resolv.conf`, `/tmp/*`, `/var/tmp/*`, and `/opt/actions-runner/_diag/*`, unmounts `/mnt/job`, syncs, and remounts `/` read-only.
+- **Windows guest:** runs as `LocalSystem` service `RaskInit`, workspace `C:\work` (linked at `C:\actions-runner\_work`), GitHub runner at `C:\actions-runner`, `LongPathsEnabled=1`, `git core.longpaths=true`. Before saving, `rask-init-windows` closes its Job Object, scrubs `%TEMP%`, `C:\Windows\Temp`, and `C:\actions-runner\_diag`, and cleanly shuts down Windows.
+- **Preserve caches on checkout:** always pass `clean: false` to `actions/checkout@v4` (otherwise `git clean -ffdx` deletes Unity's `Library/` and other untracked build caches).
+- **Never bake secrets into saved images:** pass build licences (e.g. `UNITY_LICENSE`) via GitHub Secrets, delete them in an `if: always()` step before the job exits, and pass `persist-credentials: false` to `actions/checkout@v4` whenever supplying a PAT or App token.
+- **PR workflows:** omit `rask-save=` on `pull_request` jobs so PRs run fast from the latest cached image on a discarded copy-on-write clone.
+
+## Host CLI Reference (`rask-host`)
+
+- **Build bare Linux base (100 GiB sparse `.ext4`):**
+  `rask-host base build --os linux --tarball PATH [--snapshot YYYYMMDDTHHMMSSZ] [--runner PATH] [--init-bin PATH] [--data-dir DIR] [--skip-activate]`
+- **Build bare Windows base (150 GiB sparse `.raw`, offline QEMU):**
+  `rask-host base build --os windows --iso PATH [--runner PATH] [--virtio-iso PATH] [--git-installer PATH] [--init-bin PATH] [--timeout MINUTES] [--data-dir DIR] [--skip-activate]`
+- **Switch active base (`bases/<os>/current`):**
+  `rask-host base activate <os>/<name> [--data-dir DIR]`
+- **Push or pull bare OS bases to/from optional S3 chunk store:**
+  `rask-host base push <os>/<name> [--config PATH] [--data-dir DIR] [--force]`
+  `rask-host base pull <os>/<name> [--config PATH] [--data-dir DIR] [--skip-activate]`
+- **List local or remote (`--remote`, no local `data_dir` needed) bases and saved images:**
+  `rask-host images list [--os linux|windows] [--data-dir DIR | --remote [--config PATH]]`
+- **Delete local versions or remote S3 manifests (`--remote`, never touches `bases/`):**
+  `rask-host images delete <os>/<name>[:<version>] [--data-dir DIR]`
+  `rask-host images delete --remote <os>/<name>[:<version-id>] [--config PATH]`
+- **Push, pull, or garbage-collect (S3 `locks/` coordinated with 24 h grace window, standalone CI-safe) S3 chunk-synced images:**
+  `rask-host images push <os>/<name> [--config PATH] [--data-dir DIR] [--force]`
+  `rask-host images pull <os>/<name> [--config PATH] [--data-dir DIR]`
+  `rask-host images gc [--config PATH] [--dry-run] [--keep-versions N]`
+- **Run a local offline script inside a VM (great for local testing or offline image priming):**
+  `rask-host run --os linux|windows --start-from base|NAME --script PATH [--save-as NAME] [--timeout MINUTES] [--files DIR] [--machine-id FILE] [--data-dir DIR] [--no-jailer]`
+- **Run GitHub polling daemon:**
+  `rask-host github [--config /etc/rask/host.json]`
+- **Overdue VM watchdog (run via 1-minute systemd timer):**
+  `rask-host watch [--data-dir /var/lib/rask]`
+
+## `host.json` Configuration (`rask-host github`)
+
+Required fields:
+- `org` (string): GitHub organization or personal account name.
+- `repos` (array of strings, 1–64): repository names to poll (keep non-overlapping across simultaneously running `rask-host` daemons).
+- `app_id` (integer): GitHub App ID.
+- `installation_id` (integer): GitHub App installation ID.
+- `private_key_path` (path): mode-`0600` `.pem` file for the GitHub App.
+
+Optional fields (with defaults):
+- `scope`: `"org"` (default; restrict the organization's Default runner group to the exact `"repos"` list) or `"repo"` (for personal accounts).
+- `github_api_base`: `"https://api.github.com"` (HTTPS, or `http://127.0.0.1:<port>` for local testing).
+- `data_dir`: `"/var/lib/rask"` (must be on `btrfs`).
+- `poll_seconds`: `10` (1–300).
+- `egress_allow`: `[]` — list of `"<ipv4>:<tcp-port>"` allowed through the private-range firewall block (e.g. VPN licence servers).
+- `vm_vcpus`: `4` (1–64).
+- `vm_memory_mib`: `12288` (512–262144).
+- `slots`: `1` (startup verifies RAM fits `2 GiB + slots * (vm_memory_mib + max(128, ceil(1%)))`).
+- `run_log_retention_days`: `14` (1–3650).
+- `run_log_max_mib`: `2048` (64–1048576).
+- `image_versions_keep`: `2` (1–100).
+- `min_free_mib`: `10240` (512–1048576).
+- `storage` (optional; omit for 100% local NVMe btrfs): `{ "type": "s3", "endpoint": "https://...", "region": "us-east-1", "bucket": "...", "prefix": "rask", "path_style": true, "auth": { "type": "file", "path": "/etc/rask/s3-creds.json" } | { "type": "ec2_imds" }, "concurrency": 8 }`. Inline credentials in `host.json` are refused; `file` enforces mode `0600`. Standalone S3 commands (`images push|pull|gc`, `base push|pull`, `--remote`) also accept a minimal storage-only JSON (`data_dir` + `storage`, no GitHub fields).
+
+## Docs & Example Workflows
+
+- [docs/setup.md](docs/setup.md): Complete host setup guide (`btrfs` partition vs. loopback trial, `install.sh` / `setup-host.sh`, Ubuntu tarball & Windows ISO base builds, GitHub App setup & `scope: "org"` runner-group policy, S3 config).
+- [docs/scenarios.md](docs/scenarios.md): End-to-end guides for Hello World, toolchain->game `needs:` chains, multi-repo layouts, central CI repos, and S3 sync + scheduled GC.
+- [examples/README.md](examples/README.md): Overview of Rask image chaining and workflow rules.
+- [examples/hello-world.yml](examples/hello-world.yml): 1-minute smoke test verifying polling, VM boot, `rask-save=`, and cache reuse.
+- [examples/unity-linux-webgl.yml](examples/unity-linux-webgl.yml): Linux `needs:` chain installing Unity 6 + WebGL onto `base` and building a WebGL client.
+- [examples/unity-linux-il2cpp.yml](examples/unity-linux-il2cpp.yml): Linux IL2CPP workflow with read-only PR builds and cache-saving `main` builds.
+- [examples/unity-windows-il2cpp.yml](examples/unity-windows-il2cpp.yml): Windows Server 2025 `needs:` chain installing VS 2022 C++ Build Tools + Unity 6 + Windows IL2CPP and building a Windows x64 player.
+- [examples/multi-repo.yml](examples/multi-repo.yml): Multi-repo sibling symlink and recursive Git submodule workflows preserving `Library/`.
+- [examples/central-ci.yml](examples/central-ci.yml): Central Actions repo building commits from a separate game repo via `workflow_dispatch` + `source_sha`.
+- [examples/s3-gc.yml](examples/s3-gc.yml): Weekly S3 chunk GC running on GitHub-hosted `ubuntu-24.04` with zero KVM or root.

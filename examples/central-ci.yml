@@ -1,0 +1,98 @@
+# Central CI / Actions repository example (`workflow_dispatch` + `source_sha`)
+#
+# Use this pattern when your studio keeps all build workflows in a dedicated
+# central repository (e.g. `your-org/game-ci`) while building commits from
+# separate game repositories (e.g. `your-org/game-client`).
+#
+# Security rules for central CI repos:
+#   1. Because `rask-host` tracks image ownership against the workflow
+#      repository (`game-ci`), gate `rask-save=` strictly on an allowlisted
+#      `source_repo`, `inputs.source_ref == 'refs/heads/main'`, AND empty
+#      `inputs.source_sha` (or verify `git merge-base --is-ancestor HEAD origin/main`)
+#      so an arbitrary `source_sha` or other repository can never overwrite the
+#      shared `main` cache image.
+#   2. Always set `persist-credentials: false` on `actions/checkout` so your
+#      `GAME_REPO_TOKEN` is never left inside `.git/config` on a saved image.
+
+name: Central Game Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_repo:
+        description: "Allowlisted game repository to build"
+        type: choice
+        options:
+          - your-org/game-client
+        default: your-org/game-client
+      source_ref:
+        description: "Branch ref of the game repo (only refs/heads/main without custom source_sha saves cache)"
+        type: string
+        default: "refs/heads/main"
+      source_sha:
+        description: "Optional exact commit SHA in source_repo to check out (runs read-only; never saves cache)"
+        type: string
+        default: ""
+      clean_build:
+        description: "Start from unity-6000.3.14f1 instead of cached game-central-linux"
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    name: Build ${{ inputs.source_repo }} (${{ inputs.source_ref }})
+    # Only include `rask-save=game-central-linux` when building tip of `refs/heads/main`
+    # on the allowlisted repository with no custom `source_sha` override.
+    runs-on: >-
+      ${{ fromJSON(format(
+        '["self-hosted","rask","rask-os=linux","rask-from={0}"{1},"rask-timeout=90"]',
+        (inputs.clean_build && 'unity-6000.3.14f1') || 'game-central-linux',
+        ((github.ref == 'refs/heads/main' && inputs.source_repo == 'your-org/game-client' && inputs.source_ref == 'refs/heads/main' && inputs.source_sha == '') && ',"rask-save=game-central-linux"') || ''
+      )) }}
+    timeout-minutes: 90
+    steps:
+      - name: Checkout target game commit (fixed path, preserve Library/, never persist PAT)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.source_repo }}
+          ref: ${{ inputs.source_sha || inputs.source_ref }}
+          token: ${{ secrets.GAME_REPO_TOKEN }}
+          path: game
+          clean: false
+          persist-credentials: false
+
+      - name: Install temporary Unity licence
+        shell: bash
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.config/unity3d/Unity/licenses"
+          printf '%s' "$UNITY_LICENSE" > "$HOME/.config/unity3d/Unity/licenses/Unity_lic.ulf"
+          chmod 600 "$HOME/.config/unity3d/Unity/licenses/Unity_lic.ulf"
+
+      - name: Build Unity Linux IL2CPP player
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Building ${SOURCE_REPO} at $(git -C "$GITHUB_WORKSPACE/game" rev-parse --short HEAD)"
+          echo "Image: from=${RASK_IMAGE_FROM:-unknown} save=${RASK_IMAGE_SAVE:-none}"
+          /opt/unity/6000.3.14f1/Editor/Unity \
+            -batchmode -nographics -quit \
+            -projectPath "$GITHUB_WORKSPACE/game" \
+            -buildTarget StandaloneLinux64 \
+            -executeMethod BuildScript.BuildLinuxIL2CPP \
+            -logFile /tmp/unity-central.log
+        env:
+          SOURCE_REPO: ${{ inputs.source_repo }}
+
+      - name: Remove Unity licence before image save
+        if: always()
+        shell: bash
+        run: rm -rf "$HOME/.config/unity3d/Unity/licenses" "$HOME/.local/share/unity3d/Unity/Unity_lic.ulf"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: central-linux-build
+          path: game/Build/Linux

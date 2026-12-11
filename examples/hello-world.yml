@@ -1,0 +1,60 @@
+# Rask Hello World smoke test
+#
+# Verifies end-to-end GitHub App polling, Firecracker VM boot, copy-on-write
+# image saving (`rask-save=hello-cache`), and cross-VM cache reuse (`needs:`)
+# in under a minute — no game engine or secrets required.
+#
+# Trigger from the Actions tab on your default branch (`main`).
+# Clean up the test image on your host afterwards with:
+#   sudo rask-host images delete linux/hello-cache
+
+name: Rask Hello World
+
+on:
+  workflow_dispatch:
+
+jobs:
+  prime:
+    name: Prime hello-cache from bare base
+    runs-on: [self-hosted, rask, rask-os=linux, rask-from=base, rask-save=hello-cache, rask-timeout=15]
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository (preserve workspace caches)
+        uses: actions/checkout@v4
+        with:
+          clean: false
+          persist-credentials: false
+
+      - name: Write cached marker inside VM
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Image: from=${RASK_IMAGE_FROM:-unknown} save=${RASK_IMAGE_SAVE:-none}"
+          echo "Host user: $(id -un) ($(id -u):$(id -g)), kernel: $(uname -r)"
+          mkdir -p "$HOME/.rask-hello"
+          date -u +"primed-at=%Y-%m-%dT%H:%M:%SZ run=${GITHUB_RUN_ID}" > "$HOME/.rask-hello/marker.txt"
+          cat "$HOME/.rask-hello/marker.txt"
+
+  verify-cache:
+    name: Boot fresh VM from hello-cache
+    needs: prime
+    runs-on: [self-hosted, rask, rask-os=linux, rask-from=hello-cache, rask-timeout=15]
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository (preserve workspace caches)
+        uses: actions/checkout@v4
+        with:
+          clean: false
+          persist-credentials: false
+
+      - name: Verify marker persisted across VMs
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Image: from=${RASK_IMAGE_FROM:-unknown} save=${RASK_IMAGE_SAVE:-none}"
+          if [ ! -f "$HOME/.rask-hello/marker.txt" ]; then
+            echo "::error::Expected $HOME/.rask-hello/marker.txt from prime job, but it was missing."
+            exit 1
+          fi
+          cat "$HOME/.rask-hello/marker.txt"
+          echo "Copy-on-write cache verified!"

@@ -1,0 +1,190 @@
+# Windows Server 2025 Unity IL2CPP example: single-workflow `needs:` image chaining
+#
+# Job 1 (`prepare-unity-win`) starts from the bare Windows Server 2025 base
+# (`rask-from=base`), installs Visual Studio 2022 C++ Build Tools + Unity Editor
+# + Windows IL2CPP support into `C:\Unity\<version>`, and saves `unity-win-<version>`.
+#
+# Job 2 (`build-windows`) runs automatically via `needs: prepare-unity-win`,
+# starts from `unity-win-<version>`, builds the Windows x64 IL2CPP player in
+# `C:\work`, and saves `game-win64` (preserving `Library\` and IL2CPP C++ caches).
+#
+# Required GitHub repository secret:
+#   UNITY_LICENSE — contents of your Unity `.ulf` licence file.
+
+name: Unity Windows IL2CPP (Chained Image Example)
+
+on:
+  workflow_dispatch:
+    inputs:
+      unity_version:
+        description: "Exact Unity version to install (e.g. 6000.3.14f1)"
+        type: string
+        default: "6000.3.14f1"
+
+jobs:
+  prepare-unity-win:
+    name: Prepare Windows VS2022 + Unity IL2CPP image
+    runs-on:
+      - self-hosted
+      - rask
+      - rask-os=windows
+      - rask-from=base
+      - rask-save=unity-win-${{ inputs.unity_version }}
+      - rask-timeout=120
+    timeout-minutes: 120
+
+    steps:
+      - name: Install Visual Studio 2022 C++ Build Tools
+        shell: powershell
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          $tmp = 'C:\Windows\Temp\vs-install'
+          New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+          $vsExe = Join-Path $tmp 'vs_buildtools.exe'
+
+          curl.exe -fsSL --retry 3 -o $vsExe 'https://aka.ms/vs/17/release/vs_buildtools.exe'
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download vs_buildtools.exe ($LASTEXITCODE)" }
+
+          $p = Start-Process -FilePath $vsExe -ArgumentList @(
+            '--quiet', '--wait', '--norestart', '--nocache',
+            '--add', 'Microsoft.VisualStudio.Workload.VCTools',
+            '--add', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64',
+            '--add', 'Microsoft.VisualStudio.Component.Windows11SDK.26100'
+          ) -Wait -PassThru
+          if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) {
+            throw "VS 2022 Build Tools installer failed with exit code $($p.ExitCode)"
+          }
+          Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+
+      - name: Download and install Unity Editor + Windows IL2CPP support
+        shell: powershell
+        env:
+          UNITY_VERSION: ${{ inputs.unity_version }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          $ver = $env:UNITY_VERSION
+          $dest = "C:\Unity\$ver"
+          $tmp = 'C:\Windows\Temp\unity-install'
+          New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+
+          $apiUrl = "https://services.api.unity.com/unity/editor/release/v1/releases?version=$ver"
+          $meta = Invoke-RestMethod -Uri $apiUrl -TimeoutSec 60
+          $rel = $meta.results | Where-Object { $_.version -eq $ver } | Select-Object -First 1
+          if (-not $rel) { throw "Unity release $ver not found at $apiUrl" }
+
+          $win = $rel.downloads | Where-Object { $_.platform -eq 'WINDOWS' -and $_.architecture -eq 'X86_64' } | Select-Object -First 1
+          if (-not $win) { throw "Unity $ver WINDOWS X86_64 download not found" }
+
+          $modules = @()
+          foreach ($m in @($win.modules)) {
+            $modules += $m
+            if ($m.PSObject.Properties['subModules'] -and $m.subModules) {
+              $modules += @($m.subModules)
+            }
+          }
+          $il2cpp = $modules | Where-Object { $_.id -eq 'windows-il2cpp' } | Select-Object -First 1
+          if (-not $il2cpp) { throw "Module 'windows-il2cpp' not found for Unity $ver" }
+
+          function Install-UnityExe {
+            param([string]$Url, [string]$Sri, [string]$FileName)
+            if (-not $Url.StartsWith('https://')) { throw "Refusing non-HTTPS URL: $Url" }
+            $exePath = Join-Path $tmp $FileName
+            curl.exe -fsSL --retry 3 -o $exePath $Url
+            if ($LASTEXITCODE -ne 0) { throw "curl.exe failed ($LASTEXITCODE) for $Url" }
+
+            if ($Sri) {
+              $parts = $Sri.Split('-', 2)
+              $algo = $parts[0].ToUpperInvariant()
+              $expected = ([BitConverter]::ToString([Convert]::FromBase64String($parts[1])) -replace '-', '').ToLowerInvariant()
+              $actual = (Get-FileHash -LiteralPath $exePath -Algorithm $algo).Hash.ToLowerInvariant()
+              if ($actual -ne $expected) { throw "Integrity mismatch for ${exePath}: expected $expected, got $actual" }
+            }
+
+            # NSIS requires /D=<path> as the final unquoted argument with no trailing backslash.
+            $proc = Start-Process -FilePath $exePath -ArgumentList "/S /D=$dest" -Wait -PassThru
+            if ($proc.ExitCode -ne 0) { throw "$FileName exited with code $($proc.ExitCode)" }
+            Remove-Item -LiteralPath $exePath -Force -ErrorAction SilentlyContinue
+          }
+
+          Install-UnityExe -Url $win.url -Sri $win.integrity -FileName "UnitySetup64-$ver.exe"
+          Install-UnityExe -Url $il2cpp.url -Sri $il2cpp.integrity -FileName "UnitySetup-Windows-IL2CPP-$ver.exe"
+
+          Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+          if (-not (Test-Path -LiteralPath "$dest\Editor\Unity.exe")) { throw "Unity.exe missing under $dest" }
+          if (-not (Test-Path -LiteralPath "$dest\Editor\Data\PlaybackEngines\WindowsStandaloneSupport")) {
+            throw "WindowsStandaloneSupport missing under $dest"
+          }
+          Write-Host "Installed Unity $ver + Windows IL2CPP at $dest"
+
+  build-windows:
+    name: Build Windows x64 IL2CPP player
+    needs: prepare-unity-win
+    runs-on:
+      - self-hosted
+      - rask
+      - rask-os=windows
+      - rask-from=unity-win-${{ inputs.unity_version }}
+      - rask-save=game-win64
+      - rask-timeout=120
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout repository (preserve Library\)
+        uses: actions/checkout@v4
+        with:
+          clean: false
+
+      - name: Install Unity licence (temporary)
+        shell: powershell
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrEmpty($env:UNITY_LICENSE)) { throw 'UNITY_LICENSE secret is not set' }
+          New-Item -ItemType Directory -Path 'C:\ProgramData\Unity' -Force | Out-Null
+          [System.IO.File]::WriteAllText('C:\ProgramData\Unity\Unity_lic.ulf', $env:UNITY_LICENSE, (New-Object System.Text.UTF8Encoding($false)))
+
+      - name: Build Windows x64 IL2CPP player
+        shell: powershell
+        env:
+          UNITY_VERSION: ${{ inputs.unity_version }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $unity = "C:\Unity\$($env:UNITY_VERSION)\Editor\Unity.exe"
+          Write-Host "Image: from=$env:RASK_IMAGE_FROM save=$env:RASK_IMAGE_SAVE"
+
+          $proc = Start-Process -FilePath $unity -ArgumentList @(
+            '-batchmode', '-nographics', '-quit',
+            '-projectPath', $env:GITHUB_WORKSPACE,
+            '-buildTarget', 'Win64',
+            '-executeMethod', 'BuildScript.BuildWindowsIL2CPP',
+            '-logFile', 'C:\Windows\Temp\unity-win64.log'
+          ) -Wait -PassThru
+
+          if ($proc.ExitCode -ne 0) {
+            if (Test-Path -LiteralPath 'C:\Windows\Temp\unity-win64.log') {
+              Get-Content -LiteralPath 'C:\Windows\Temp\unity-win64.log' -Tail 80
+            }
+            throw "Unity exited with code $($proc.ExitCode)"
+          }
+
+      - name: Remove Unity licence before image save
+        if: always()
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path -LiteralPath 'C:\ProgramData\Unity\Unity_lic.ulf') {
+            Remove-Item -LiteralPath 'C:\ProgramData\Unity\Unity_lic.ulf' -Force
+          }
+
+      - name: Upload Windows build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-il2cpp-build
+          path: Build/Windows

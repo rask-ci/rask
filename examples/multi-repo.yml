@@ -1,0 +1,124 @@
+# Multi-repo Unity Linux IL2CPP example: sibling symlink & Git submodules
+#
+# Shows both standard studio multi-repo layouts on Rask:
+#   1. `sibling-symlink`: checks out the game repo and a shared-assets repo into
+#      fixed sibling folders (`client/` and `shared-assets/`) with `clean: false`
+#      so `client/Assets/ExternalAssets -> ../../shared-assets` resolves cleanly
+#      and preserves `client/Library/` across builds.
+#   2. `git-submodules`: checks out with `submodules: recursive` and `clean: false`.
+#
+# Prerequisites:
+#   - A toolchain image `unity-6000.3.14f1` with `linux-il2cpp` installed.
+#   - A fine-grained PAT or GitHub App token in `secrets.SHARED_REPOS_TOKEN`
+#     with read access to your private sibling/submodule repositories.
+
+name: Multi-Repo Unity Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      clean_build:
+        description: "Start from unity-6000.3.14f1 instead of cached project images"
+        type: boolean
+        default: false
+
+jobs:
+  sibling-symlink:
+    name: Build with sibling shared-assets repo
+    runs-on: >-
+      ${{ fromJSON(format(
+        '["self-hosted","rask","rask-os=linux","rask-from={0}"{1},"rask-timeout=90"]',
+        ((github.event_name == 'workflow_dispatch' && inputs.clean_build) && 'unity-6000.3.14f1') || 'game-multi-sibling',
+        ((github.event_name != 'pull_request' && github.ref == 'refs/heads/main') && ',"rask-save=game-multi-sibling"') || ''
+      )) }}
+    timeout-minutes: 90
+    steps:
+      - name: Checkout game client (fixed path, preserve Library/)
+        uses: actions/checkout@v4
+        with:
+          path: client
+          clean: false
+          persist-credentials: false
+
+      - name: Checkout sibling shared-assets repo (fixed path, never persist PAT)
+        uses: actions/checkout@v4
+        with:
+          repository: your-org/shared-assets
+          ref: main
+          token: ${{ secrets.SHARED_REPOS_TOKEN }}
+          path: shared-assets
+          clean: false
+          persist-credentials: false
+
+      - name: Install temporary Unity licence
+        shell: bash
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.config/unity3d/Unity/licenses"
+          printf '%s' "$UNITY_LICENSE" > "$HOME/.config/unity3d/Unity/licenses/Unity_lic.ulf"
+          chmod 600 "$HOME/.config/unity3d/Unity/licenses/Unity_lic.ulf"
+
+      - name: Build Unity Linux IL2CPP player
+        shell: bash
+        run: |
+          set -euo pipefail
+          /opt/unity/6000.3.14f1/Editor/Unity \
+            -batchmode -nographics -quit \
+            -projectPath "$GITHUB_WORKSPACE/client" \
+            -buildTarget StandaloneLinux64 \
+            -executeMethod BuildScript.BuildLinuxIL2CPP \
+            -logFile /tmp/unity-sibling.log
+
+      - name: Remove Unity licence before image save
+        if: always()
+        shell: bash
+        run: rm -rf "$HOME/.config/unity3d/Unity/licenses" "$HOME/.local/share/unity3d/Unity/Unity_lic.ulf"
+
+  git-submodules:
+    name: Build with recursive Git submodules
+    runs-on: >-
+      ${{ fromJSON(format(
+        '["self-hosted","rask","rask-os=linux","rask-from={0}"{1},"rask-timeout=90"]',
+        ((github.event_name == 'workflow_dispatch' && inputs.clean_build) && 'unity-6000.3.14f1') || 'game-multi-submodules',
+        ((github.event_name != 'pull_request' && github.ref == 'refs/heads/main') && ',"rask-save=game-multi-submodules"') || ''
+      )) }}
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repo + submodules (preserve Library/, never persist PAT)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          token: ${{ secrets.SHARED_REPOS_TOKEN }}
+          clean: false
+          persist-credentials: false
+
+      - name: Install temporary Unity licence
+        shell: bash
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.config/unity3d/Unity/licenses"
+          printf '%s' "$UNITY_LICENSE" > "$HOME/.config/unity3d/Unity/licenses/Unity_lic.ulf"
+          chmod 600 "$HOME/.config/unity3d/Unity/licenses/Unity_lic.ulf"
+
+      - name: Build Unity Linux IL2CPP player
+        shell: bash
+        run: |
+          set -euo pipefail
+          /opt/unity/6000.3.14f1/Editor/Unity \
+            -batchmode -nographics -quit \
+            -projectPath "$GITHUB_WORKSPACE" \
+            -buildTarget StandaloneLinux64 \
+            -executeMethod BuildScript.BuildLinuxIL2CPP \
+            -logFile /tmp/unity-submodules.log
+
+      - name: Remove Unity licence before image save
+        if: always()
+        shell: bash
+        run: rm -rf "$HOME/.config/unity3d/Unity/licenses" "$HOME/.local/share/unity3d/Unity/Unity_lic.ulf"
