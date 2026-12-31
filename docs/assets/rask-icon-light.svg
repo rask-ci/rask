@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="512" height="512" role="img" aria-label="Rask">
+  <rect x="1" y="1" width="126" height="126" rx="30" fill="#f6f8fa" stroke="#d0d7de" stroke-width="2" />
+  <polygon points="44.12,77.81 64.00,89.29 64.00,107.14 44.12,95.66" fill="#b2bac4" />
+  <polygon points="83.88,77.81 64.00,89.29 64.00,107.14 83.88,95.66" fill="#d6dde5" />
+  <polygon points="35.66,59.96 64.00,76.32 64.00,94.17 35.66,77.81" fill="#7a828c" />
+  <polygon points="92.34,59.96 64.00,76.32 64.00,94.17 92.34,77.81" fill="#b2bac4" />
+  <polygon points="27.19,42.11 64.00,63.36 64.00,81.21 27.19,59.96" fill="#3d444d" />
+  <polygon points="100.81,42.11 64.00,63.36 64.00,81.21 100.81,59.96" fill="#7a828c" />
+  <polygon points="64.00,20.86 100.81,42.11 64.00,63.36 27.19,42.11" fill="#0d1117" />
+</svg>

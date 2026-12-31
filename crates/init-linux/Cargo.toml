@@ -1,0 +1,18 @@
+[package]
+name = "rask-init-linux"
+description = "Minimal PID 1 init binary for Rask Linux Firecracker guest VMs"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+# Linux system calls (mount, kill, ...) as safe functions. Only the parts init uses are switched on.
+# "std" lets paths be plain &str and errors print; "mount" is mount(2) and umount(2); "process" is kill(2);
+# "fs" is sync(2);
+# "system" is reboot(2), which ends the VM.
+rustix = { version = "1", default-features = false, features = ["std", "mount", "process", "fs", "system"] }

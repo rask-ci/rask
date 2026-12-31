@@ -1,0 +1,106 @@
+# Scheduled S3 image garbage collection (runs on free GitHub-hosted ubuntu-latest)
+#
+# `rask-host images gc` requires zero local btrfs storage, zero KVM, and zero
+# root privileges. It coordinates safely with live host pushes via S3 `locks/`
+# and preserves a 24-hour grace window on newly uploaded chunks.
+#
+# Required repository secrets / variables:
+#   - vars.RASK_S3_ENDPOINT   (e.g. https://s3.us-east-1.amazonaws.com)
+#   - vars.RASK_S3_REGION     (e.g. us-east-1)
+#   - vars.RASK_S3_BUCKET     (e.g. my-studio-rask-images)
+#   - vars.RASK_S3_PREFIX     (e.g. rask)
+#   - secrets.RASK_S3_ACCESS_KEY_ID
+#   - secrets.RASK_S3_SECRET_ACCESS_KEY
+
+name: Rask S3 Garbage Collection
+
+on:
+  schedule:
+    # Weekly on Sunday at 04:00 UTC
+    - cron: "0 4 * * 0"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Preview deletions without deleting anything"
+        type: boolean
+        default: true
+      keep_versions:
+        description: "Number of newest manifests to retain per remote image"
+        type: string
+        default: "3"
+
+permissions:
+  contents: read
+
+jobs:
+  s3-gc:
+    name: Garbage-collect unreferenced S3 chunks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RASK_VERSION: v0.1.0
+    steps:
+      - name: Download and verify rask-host binary
+        run: |
+          set -euo pipefail
+          BASE_URL="https://github.com/rask-ci/rask/releases/download/${RASK_VERSION}"
+          BUNDLE="rask-${RASK_VERSION}-linux-x86_64"
+          curl -fsSLO "${BASE_URL}/${BUNDLE}.tar.gz"
+          curl -fsSLO "${BASE_URL}/SHA256SUMS.txt"
+          sha256sum -c SHA256SUMS.txt
+          tar -xzf "${BUNDLE}.tar.gz" "${BUNDLE}/rask-host"
+          install -m 0755 "${BUNDLE}/rask-host" ./rask-host
+          ./rask-host --version
+
+      - name: Run S3 garbage collection
+        env:
+          S3_ENDPOINT: ${{ vars.RASK_S3_ENDPOINT }}
+          S3_REGION: ${{ vars.RASK_S3_REGION }}
+          S3_BUCKET: ${{ vars.RASK_S3_BUCKET }}
+          S3_PREFIX: ${{ vars.RASK_S3_PREFIX }}
+          S3_ACCESS_KEY_ID: ${{ secrets.RASK_S3_ACCESS_KEY_ID }}
+          S3_SECRET_ACCESS_KEY: ${{ secrets.RASK_S3_SECRET_ACCESS_KEY }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
+          KEEP_VERSIONS: ${{ github.event_name == 'workflow_dispatch' && inputs.keep_versions || '3' }}
+        run: |
+          set -euo pipefail
+          WORK="$(mktemp -d)"
+          chmod 0700 "$WORK"
+          trap 'rm -rf "$WORK"' EXIT
+
+          # Write mode-0600 S3 credentials and minimal storage-only config.
+          python3 - "$WORK" <<'PY'
+          import json, os, pathlib, sys
+          work = pathlib.Path(sys.argv[1])
+          creds = {
+              "access_key_id": os.environ["S3_ACCESS_KEY_ID"],
+              "secret_access_key": os.environ["S3_SECRET_ACCESS_KEY"],
+          }
+          creds_path = work / "s3-creds.json"
+          creds_path.write_text(json.dumps(creds), encoding="utf-8")
+          os.chmod(creds_path, 0o600)
+
+          cfg = {
+              "storage": {
+                  "type": "s3",
+                  "endpoint": os.environ["S3_ENDPOINT"],
+                  "region": os.environ["S3_REGION"],
+                  "bucket": os.environ["S3_BUCKET"],
+                  "prefix": os.environ["S3_PREFIX"],
+                  "path_style": True,
+                  "concurrency": 8,
+                  "auth": {"type": "file", "path": str(creds_path)},
+              }
+          }
+          cfg_path = work / "storage.json"
+          cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+          os.chmod(cfg_path, 0o600)
+          PY
+
+          GC_ARGS=(images gc --config "$WORK/storage.json" --keep-versions "$KEEP_VERSIONS")
+          if [ "$DRY_RUN" = "true" ]; then
+            GC_ARGS+=(--dry-run)
+          fi
+
+          ./rask-host images list --remote --config "$WORK/storage.json"
+          ./rask-host "${GC_ARGS[@]}"

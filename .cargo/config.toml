@@ -1,0 +1,7 @@
+[target.x86_64-pc-windows-gnu]
+linker = "x86_64-w64-mingw32-gcc"
+
+[env]
+# Lets `ring` compile its C code against musl headers on Ubuntu/Debian (`musl-tools`) without
+# overriding an explicit CC_x86_64_unknown_linux_musl set in the caller's environment.
+CC_x86_64_unknown_linux_musl = "musl-gcc"

@@ -1,0 +1,41 @@
+[package]
+name = "rask-host"
+description = "Self-hosted CI/CD runner host with hardware-isolated Linux/Windows VMs and copy-on-write btrfs images"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Optional S3 4 MiB zstd chunk sync (synchronous ureq + ring + zstd; zero tokio).
+s3 = ["dep:zstd"]
+
+[dependencies]
+# Reads the command line. A tokenizer: our code decides what each option means and writes every error message.
+lexopt = "0.3.2"
+# Linux system calls as safe functions, as in crates/init-linux. "fs" holds the reflink call (FICLONE) that clones a disk;
+# "process" and "event" hold pidfd_open and poll, which wait for Firecracker to end without a polling loop.
+rustix = { version = "1", default-features = false, features = ["std", "fs", "event", "process", "rand"] }
+# Encodes the run ID. The host supplies the timestamp and random bytes.
+uuid = { version = "1.29.3", default-features = false }
+# JSON for host.json and GitHub REST API payloads.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Blocking HTTPS client (rustls + ring, no async runtime) and RS256 JWT signing for GitHub App auth.
+ureq = { version = "3", features = ["json"] }
+jsonwebtoken = { version = "9", default-features = false, features = ["use_pem"] }
+# Landlock LSM filesystem confinement for QEMU Windows guest VMs (ABI::V5 + BestEffort).
+landlock = "0.4.8"
+# Raw async-signal-safe syscalls and `FS_IOC_FIEMAP` strictly inside the single audited `os_sys.rs` module.
+libc = "0.2"
+# Derives Display and std::error::Error right beside each error enum variant.
+thiserror = "2"
+# Streaming SHA-256 verification of cached base-build helpers (already in Cargo.lock via rustls/jsonwebtoken).
+ring = "0.17.14"
+# Level-1 zstd chunk compression/decompression for optional `--features s3` chunk sync.
+zstd = { version = "0.14.3", default-features = false, features = ["arrays"], optional = true }

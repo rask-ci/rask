@@ -1,0 +1,49 @@
+name: Bug report
+description: Report a bug in rask-host, guest init, base builder, S3 sync, or setup scripts
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! For security vulnerabilities, please use [GitHub Private Vulnerability Reporting](https://github.com/rask-ci/rask/security/advisories/new) instead of a public issue.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected to happen.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Commands, workflow labels (`runs-on`), and relevant redacted `host.json` settings.
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Rask version
+      description: Output of `rask-host --version` (or commit SHA).
+      placeholder: "rask-host 0.1.0"
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Host & guest environment
+      description: Host OS/kernel (`uname -a`), filesystem (`stat -f -c %T /var/lib/rask`), bare-metal vs. nested KVM, guest OS (`linux` / `windows`), and S3 provider if enabled.
+      placeholder: "Ubuntu 24.04, kernel 6.8, btrfs NVMe, bare metal, linux guest"
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      description: Redacted `journalctl -u rask-host.service` or `runs/<run-id>/console.log` excerpts (remove any tokens, keys, or private hostnames).
+      render: text

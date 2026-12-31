@@ -1,0 +1,39 @@
+# One cargo workspace for everything Rask writes. Each program is a crate under crates/.
+[workspace]
+resolver = "3"
+members = ["crates/host", "crates/init-linux", "crates/init-windows"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license-file = "LICENSE"
+repository = "https://github.com/rask-ci/rask"
+
+# Strict zero-panic lints enforced across every crate via `[lints] workspace = true`.
+# Findings are fixed, never silenced. The only permitted `#[allow(unsafe_code)]` opt-ins are the
+# two audited OS boundary modules (`win32.rs` in `crates/init-windows` and
+# `os_sys.rs` in `crates/host`); every other file remains unsafe-free.
+[workspace.lints.rust]
+# Denied workspace-wide; only the single audited boundary module per crate may opt in.
+unsafe_code = "deny"
+# Any compiler warning fails the build.
+warnings = "deny"
+
+[workspace.lints.clippy]
+# Clippy's standard set. priority = -1 lets the single lints below override it.
+all = { level = "deny", priority = -1 }
+# No code path may panic: no unwrap, expect, panic!, todo, unimplemented, unreachable.
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+# No unchecked indexing (`a[i]` panics when i is out of range) and no unchecked arithmetic
+# (`a + b` overflows). Use `.get(i)`, `checked_add` and similar, and handle the None.
+indexing_slicing = "deny"
+arithmetic_side_effects = "deny"
+# No error thrown away with `let _ = ...`.
+let_underscore_must_use = "deny"
+# A `match` over an enum lists every case: no `_ =>` catch-all, so a new case is a compile error.
+wildcard_enum_match_arm = "deny"

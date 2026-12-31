@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a Security Vulnerability
+    url: https://github.com/rask-ci/rask/security/advisories/new
+    about: Please report security vulnerabilities privately via GitHub Private Vulnerability Reporting (see SECURITY.md).
+  - name: Questions & Discussions
+    url: https://github.com/rask-ci/rask/discussions
+    about: Ask setup questions, share workflows, or discuss ideas with the community.
